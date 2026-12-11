@@ -1,0 +1,157 @@
+name: HOUSEKEEP R13C isolated browser QA
+on:
+  push:
+    branches: [housekeep-r13c-qa, main]
+    paths:
+      - 'owner.html'
+      - 'owner-demo.html'
+      - 'staff.html'
+      - 'member.html'
+      - 'index.html'
+      - 'system-check.html'
+      - 'demo-guide.html'
+      - 'housekeep-operation-guide.html'
+      - 'housekeep-support-print.html'
+      - '.github/workflows/housekeep-r13c-support-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated browser and PDF test dependencies
+        run: |
+          python -m pip install playwright pymupdf
+          python -m playwright install --with-deps chromium
+          sudo apt-get install -y fonts-noto-cjk
+      - name: Run isolated browser QA (no production API or deployment)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p housekeep-r13c-evidence
+          git rev-parse HEAD > housekeep-r13c-evidence/source-head.txt
+          python -m http.server 8765 --bind 127.0.0.1 >housekeep-r13c-evidence/http.log 2>&1 &
+          SERVER=$!
+          trap 'kill "$SERVER" || true' EXIT
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8765/owner-demo.html -o /dev/null && break; sleep 1; done
+          cat > /tmp/housekeep-r13c-qa.py <<'PY'
+          from playwright.sync_api import sync_playwright
+          from pathlib import Path
+          import json,fitz,traceback,sys,os
+          ROOT='http://127.0.0.1:8765/'; E=Path('housekeep-r13c-evidence'); E.mkdir(exist_ok=True)
+          results=[]; errors=[]; blocked=[]; writes=[]
+          def test(name,fn):
+           try: details=fn();results.append({'name':name,'pass':True,'detail':details});print('PASS',name,details,flush=True)
+           except Exception as e:results.append({'name':name,'pass':False,'detail':traceback.format_exc()});print('FAIL',name,traceback.format_exc(),flush=True)
+          with sync_playwright() as p:
+           browser=p.chromium.launch(args=['--no-sandbox','--disable-dev-shm-usage'])
+           ctx=browser.new_context(viewport={'width':1440,'height':900});ctx.set_default_timeout(8000)
+           def route(r):
+            if r.request.url.startswith(ROOT):r.continue_()
+            else:
+             blocked.append({'method':r.request.method,'url':r.request.url.split('?')[0]});
+             if r.request.method not in ['GET','HEAD','OPTIONS']:writes.append(r.request.method)
+             r.abort()
+           ctx.route('**/*',route)
+           ctx.on('page',lambda page:page.on('pageerror',lambda e:errors.append(str(e))))
+           page=ctx.new_page()
+           def login(page):
+            page.goto(ROOT+'owner-demo.html');page.locator('#adminCode').fill('1234');page.locator('#loginBtn').click();page.locator('#login').wait_for(state='hidden')
+           def open_support(page):page.locator('#hkSupportEntry').click();page.locator('#hkSupportDialog[open]').wait_for()
+           def owner_width(w):
+            page.set_viewport_size({'width':w,'height':900 if w>760 else 740});login(page);assert page.locator('#hkSupportEntry').count()==1
+            assert page.locator('.nav button').last.get_attribute('id')=='hkSupportEntry';assert page.locator('.view.on').get_attribute('id')=='dashboard';open_support(page)
+            cards=page.locator('.hk-r13-grid > *');assert cards.count()==3
+            cols=page.locator('.hk-r13-grid').evaluate('(e)=>getComputedStyle(e).gridTemplateColumns.split(" ").length');assert cols==(3 if w>760 else 1),cols
+            page.screenshot(path=str(E/f'popup-{w}.png'));page.keyboard.press('Escape');assert not page.locator('#hkSupportDialog').is_visible();assert page.locator('.view.on').get_attribute('id')=='dashboard'
+            # preserve existing form value on popup
+            page.locator('[data-view="settings"]').click();page.locator('#sCompanyName').fill('TEST_ONLY');open_support(page);page.locator('[data-close-support]').click();assert page.locator('#sCompanyName').input_value()=='TEST_ONLY';assert page.locator('.view.on').get_attribute('id')=='settings'
+            open_support(page);page.locator('[data-start-tour]').click();page.locator('#hkSupportTour').wait_for();bounds=[]
+            for i in range(10):
+             page.wait_for_timeout(170);t=page.locator('.hk-r13-target');assert t.count()==1 and t.is_visible(),i
+             rect=page.locator('#hkSupportTour').bounding_box();r=t.bounding_box();assert rect and r
+             overlap=max(0,min(rect['x']+rect['width'],r['x']+r['width'])-max(rect['x'],r['x']))*max(0,min(rect['y']+rect['height'],r['y']+r['height'])-max(rect['y'],r['y']))
+             assert overlap<1,(i+1,overlap,rect,r)
+             assert rect['x']>=0 and rect['y']>=0 and rect['x']+rect['width']<=w+1 and rect['y']+rect['height']<=page.viewport_size['height']+1,(i+1,rect)
+             bounds.append({'step':i+1,'overlap':overlap});
+             if i==0:page.screenshot(path=str(E/f'tour-{w}.png'))
+             page.locator('[data-next]').click()
+            assert not page.locator('#hkSupportTour').is_visible();assert page.locator('.view.on').get_attribute('id')=='settings';assert page.locator('#sCompanyName').input_value()=='TEST_ONLY'
+            return {'columns':cols,'steps':bounds,'restored':True}
+           for w in [1440,768,390,320]:test('owner '+str(w),lambda w=w:owner_width(w))
+           def close_popup(pop):
+            try:
+             with pop.expect_event('close',timeout=5000):
+              try: pop.locator('#closeTab').click(no_wait_after=True)
+              except Exception:
+               if not pop.is_closed(): raise
+            except Exception:
+             if not pop.is_closed(): raise
+            assert pop.is_closed(), 'popup did not close'
+            assert not page.is_closed(), 'original page closed'
+           def tab_test():
+            page.set_viewport_size({'width':1440,'height':900});login(page);open_support(page)
+            with page.expect_popup() as ev:page.locator('.hk-r13-grid .blue').click()
+            pop=ev.value;pop.wait_for_load_state();assert 'role=owner' in pop.url;assert pop.locator('.role[aria-pressed=true]').inner_text().startswith('オーナー');assert not page.locator('#hkSupportDialog').is_visible();close_popup(pop)
+            open_support(page)
+            with page.expect_popup() as ev:page.locator('.hk-r13-grid .yellow').click()
+            pop=ev.value;pop.wait_for_load_state();assert 'support-print' in pop.url;assert 'role=owner' in pop.url;assert pop.locator('.role[aria-pressed=true]').inner_text().startswith('オーナー');assert not page.locator('#hkSupportDialog').is_visible();close_popup(pop)
+            assert page.locator('.view.on').get_attribute('id')=='dashboard';return '別タブ2種類、初期役割、閉じる、元画面維持'
+           test('owner actual popup tabs',tab_test)
+           def guide(role,w):
+            page.set_viewport_size({'width':w,'height':900});page.goto(ROOT+'housekeep-operation-guide.html?role='+role);count=page.locator('#topicSelect option').count();assert count
+            for i in range(count):
+             if w>760:page.locator('#toc button').nth(i).click()
+             else:page.locator('#topicSelect').select_option(str(i))
+             assert page.locator('#topic h3').inner_text()==page.locator('#topicSelect option').nth(i).inner_text();assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+            return count
+           for r in ['owner','staff','customer','check']:
+            for w in [1440,320]:test(f'guide {r} {w}',lambda r=r,w=w:guide(r,w))
+           def print_test(role,mode):
+            pp=ctx.new_page()
+            try:
+             pp.set_viewport_size({'width':1440,'height':900});pp.goto(ROOT+'housekeep-support-print.html?role='+role);pp.locator('#'+mode).click()
+             assert pp.locator('#'+mode).get_attribute('aria-pressed')=='true', 'print mode not selected'
+             assert pp.locator('#sheet').evaluate('(e,m)=>e.classList.contains(m)',mode), 'sheet mode mismatch'
+             pp.evaluate('() => { window.__printCount=0; window.print=function(){window.__printCount+=1;}; }')
+             before=pp.evaluate('() => window.__printCount');assert before==0, f'print count before click: {before}'
+             pp.locator('#printNow').click();pp.wait_for_function('() => window.__printCount >= 1',timeout=3000)
+             count=pp.evaluate('() => window.__printCount');assert count==1, f'print count after click: {count}'
+             titles=pp.locator('#sheet h3').all_inner_texts();assert titles, 'empty manual';f=E/f'{role}-{mode}.pdf'
+             pp.evaluate('() => document.fonts.ready');pp.pdf(path=str(f),prefer_css_page_size=True,print_background=True)
+             with fitz.open(f) as doc:
+              assert all(abs(pg.rect.width-595.28)<2 and abs(pg.rect.height-841.89)<2 for pg in doc), [(pg.rect.width,pg.rect.height) for pg in doc]
+              assert mode!='quick' or len(doc)==1, f'quick pages: {len(doc)}'
+              alltext=''.join(pg.get_text() for pg in doc);norm=lambda s:''.join(s.split());missing=[t for t in titles if norm(t) not in norm(alltext)];assert not missing, f'missing PDF headings: {missing}'
+              assert all(len(pg.get_text().strip())>30 for pg in doc), 'blank or nearly blank page'
+              for idx,pg in enumerate(doc):
+               pg.get_pixmap(matrix=fitz.Matrix(1,1)).save(str(E/f'{role}-{mode}-{idx+1}.png'))
+              return {'pages':len(doc),'headings':len(titles),'printCalls':count}
+            finally:
+             pp.close()
+           for r in ['owner','staff','customer','check']:
+            for m in ['quick','full']:test(f'print {r} {m}',lambda r=r,m=m:print_test(r,m))
+           def other(p,role):
+            page.set_viewport_size({'width':390,'height':800});page.goto(ROOT+p);assert page.locator('#hkSupportEntry').count()==1;assert page.locator('#hkSupportDialog .blue').get_attribute('href').endswith('role='+role);assert page.locator('#hkSupportDialog .yellow').get_attribute('href').endswith('role='+role);return 'DOM/role mapping only; real login untested'
+           for p,r in [('owner.html','owner'),('staff.html','staff'),('member.html','customer'),('index.html','customer'),('system-check.html','check')]:test('other '+p,lambda p=p,r=r:other(p,r))
+           def landing():page.goto(ROOT+'demo-guide.html');assert page.locator('#screenGrid a').count()>0;assert 'owner-demo.html' in page.locator('#screenGrid').inner_html();return 'legacy guide entry removed; cards rendered'
+           test('landing',landing)
+           browser.close()
+          report={'tests':results,'blocked_external':blocked,'external_nonread':writes,'page_errors':errors};(E/'qa.json').write_text(json.dumps(report,ensure_ascii=False,indent=2));print('TOTAL',sum(x['pass'] for x in results),len(results),'errors',errors[:10],'blocked',len(blocked),'writes',len(writes),flush=True)
+
+          if any(not x["pass"] for x in results) or errors or writes: sys.exit(1)
+          PY
+          python /tmp/housekeep-r13c-qa.py | tee housekeep-r13c-evidence/qa.log
+      - name: Preserve QA results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: housekeep-r13c-isolated-qa-${{ github.sha }}
+          path: housekeep-r13c-evidence/
+          if-no-files-found: warn
