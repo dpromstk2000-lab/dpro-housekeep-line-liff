@@ -48,7 +48,7 @@ jobs:
           results=[]; errors=[]; blocked=[]; writes=[]
           def test(name,fn):
            try: details=fn();results.append({'name':name,'pass':True,'detail':details});print('PASS',name,details,flush=True)
-           except Exception as e:results.append({'name':name,'pass':False,'detail':str(e)});print('FAIL',name,str(e)[:600],flush=True)
+           except Exception as e:results.append({'name':name,'pass':False,'detail':traceback.format_exc()});print('FAIL',name,traceback.format_exc(),flush=True)
           with sync_playwright() as p:
            browser=p.chromium.launch(args=['--no-sandbox','--disable-dev-shm-usage'])
            ctx=browser.new_context(viewport={'width':1440,'height':900});ctx.set_default_timeout(8000)
@@ -85,13 +85,24 @@ jobs:
             assert not page.locator('#hkSupportTour').is_visible();assert page.locator('.view.on').get_attribute('id')=='settings';assert page.locator('#sCompanyName').input_value()=='TEST_ONLY'
             return {'columns':cols,'steps':bounds,'restored':True}
            for w in [1440,768,390,320]:test('owner '+str(w),lambda w=w:owner_width(w))
+           def close_popup(pop):
+            try:
+             with pop.expect_event('close',timeout=5000):
+              try: pop.locator('#closeTab').click(no_wait_after=True)
+              except Exception:
+               if not pop.is_closed(): raise
+            except Exception:
+             if not pop.is_closed(): raise
+            assert pop.is_closed(), 'popup did not close'
+            assert not page.is_closed(), 'original page closed'
            def tab_test():
             page.set_viewport_size({'width':1440,'height':900});login(page);open_support(page)
             with page.expect_popup() as ev:page.locator('.hk-r13-grid .blue').click()
-            pop=ev.value;pop.wait_for_load_state();assert 'role=owner' in pop.url;assert pop.locator('.role[aria-pressed=true]').inner_text().startswith('オーナー');assert not page.locator('#hkSupportDialog').is_visible();pop.locator('#closeTab').click();pop.wait_for_event('close',timeout=3500) if not pop.is_closed() else None
+            pop=ev.value;pop.wait_for_load_state();assert 'role=owner' in pop.url;assert pop.locator('.role[aria-pressed=true]').inner_text().startswith('オーナー');assert not page.locator('#hkSupportDialog').is_visible();close_popup(pop)
             open_support(page)
             with page.expect_popup() as ev:page.locator('.hk-r13-grid .yellow').click()
-            pop=ev.value;pop.wait_for_load_state();assert 'support-print' in pop.url;pop.locator('#closeTab').click();return '別タブ2種類、初期役割、閉じる'
+            pop=ev.value;pop.wait_for_load_state();assert 'support-print' in pop.url;assert 'role=owner' in pop.url;assert pop.locator('.role[aria-pressed=true]').inner_text().startswith('オーナー');assert not page.locator('#hkSupportDialog').is_visible();close_popup(pop)
+            assert page.locator('.view.on').get_attribute('id')=='dashboard';return '別タブ2種類、初期役割、閉じる、元画面維持'
            test('owner actual popup tabs',tab_test)
            def guide(role,w):
             page.set_viewport_size({'width':w,'height':900});page.goto(ROOT+'housekeep-operation-guide.html?role='+role);count=page.locator('#topicSelect option').count();assert count
@@ -103,11 +114,27 @@ jobs:
            for r in ['owner','staff','customer','check']:
             for w in [1440,320]:test(f'guide {r} {w}',lambda r=r,w=w:guide(r,w))
            def print_test(role,mode):
-            page.set_viewport_size({'width':1440,'height':900});page.goto(ROOT+'housekeep-support-print.html?role='+role);page.locator('#'+mode).click();page.evaluate('window.__printCount=0;window.print=()=>window.__printCount++');page.locator('#printNow').click();assert page.evaluate('window.__printCount')==1
-            titles=page.locator('#sheet h3').all_inner_texts();f=E/f'{role}-{mode}.pdf';page.pdf(path=str(f),prefer_css_page_size=True,print_background=True)
-            doc=fitz.open(f);assert all(abs(pg.rect.width-595.28)<2 and abs(pg.rect.height-841.89)<2 for pg in doc);assert mode!='quick' or len(doc)==1,len(doc)
-            alltext=''.join(pg.get_text() for pg in doc);norm=lambda s:''.join(s.split());assert all(norm(t) in norm(alltext) for t in titles),titles
-            assert all(len(pg.get_text().strip())>30 for pg in doc);return {'pages':len(doc),'headings':len(titles),'printCalls':1}
+            pp=ctx.new_page()
+            try:
+             pp.set_viewport_size({'width':1440,'height':900});pp.goto(ROOT+'housekeep-support-print.html?role='+role);pp.locator('#'+mode).click()
+             assert pp.locator('#'+mode).get_attribute('aria-pressed')=='true', 'print mode not selected'
+             assert pp.locator('#sheet').evaluate('(e,m)=>e.classList.contains(m)',mode), 'sheet mode mismatch'
+             pp.evaluate('() => { window.__printCount=0; window.print=function(){window.__printCount+=1;}; }')
+             before=pp.evaluate('() => window.__printCount');assert before==0, f'print count before click: {before}'
+             pp.locator('#printNow').click();pp.wait_for_function('() => window.__printCount >= 1',timeout=3000)
+             count=pp.evaluate('() => window.__printCount');assert count==1, f'print count after click: {count}'
+             titles=pp.locator('#sheet h3').all_inner_texts();assert titles, 'empty manual';f=E/f'{role}-{mode}.pdf'
+             pp.evaluate('() => document.fonts.ready');pp.pdf(path=str(f),prefer_css_page_size=True,print_background=True)
+             with fitz.open(f) as doc:
+              assert all(abs(pg.rect.width-595.28)<2 and abs(pg.rect.height-841.89)<2 for pg in doc), [(pg.rect.width,pg.rect.height) for pg in doc]
+              assert mode!='quick' or len(doc)==1, f'quick pages: {len(doc)}'
+              alltext=''.join(pg.get_text() for pg in doc);norm=lambda s:''.join(s.split());missing=[t for t in titles if norm(t) not in norm(alltext)];assert not missing, f'missing PDF headings: {missing}'
+              assert all(len(pg.get_text().strip())>30 for pg in doc), 'blank or nearly blank page'
+              for idx,pg in enumerate(doc):
+               pg.get_pixmap(matrix=fitz.Matrix(1,1)).save(str(E/f'{role}-{mode}-{idx+1}.png'))
+              return {'pages':len(doc),'headings':len(titles),'printCalls':count}
+            finally:
+             pp.close()
            for r in ['owner','staff','customer','check']:
             for m in ['quick','full']:test(f'print {r} {m}',lambda r=r,m=m:print_test(r,m))
            def other(p,role):
